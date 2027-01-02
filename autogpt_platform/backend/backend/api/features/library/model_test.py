@@ -381,7 +381,11 @@ async def test_agent_preset_from_db(test_user_id: str):
     assert agent.inputs == {"input1": {"type": "string", "value": "test value"}}
 
 
-def _preset_row_with_webhook() -> prisma.models.AgentPreset:
+def _preset_row_with_webhook(
+    *,
+    provider: str = "github",
+    config: dict | None = None,
+) -> prisma.models.AgentPreset:
     """A trigger preset as the library loads it: webhook row included, signing
     material and all."""
     return prisma.models.AgentPreset(
@@ -405,12 +409,12 @@ def _preset_row_with_webhook() -> prisma.models.AgentPreset:
                 "createdAt": datetime.datetime.now(),
                 "userId": "u1",
                 "organizationId": "org-1",
-                "provider": "github",
+                "provider": provider,
                 "credentialsId": "cred-1",
                 "webhookType": "repo",
                 "resource": "owner/repo",
                 "events": ["pull_request"],
-                "config": "{}",
+                "config": json.dumps(config or {}),
                 "secret": "super-secret-signing-key",
                 "providerWebhookId": "gh-provider-123",
                 "visibility": prisma.enums.ResourceVisibility.PRIVATE,
@@ -420,24 +424,68 @@ def _preset_row_with_webhook() -> prisma.models.AgentPreset:
     )
 
 
-def test_preset_serialization_redacts_webhook_signing_material():
-    """A serialized preset must never leak the webhook's signing secret or
-    provider webhook id (GHSA-4m2w-qfr5-9f3v), while still exposing the ingress
-    URL and non-sensitive metadata the frontend needs."""
-    preset = library_model.LibraryAgentPreset.from_db(_preset_row_with_webhook())
+@pytest.mark.parametrize(
+    ("provider", "config", "secret_values"),
+    [
+        ("github", {}, []),
+        (
+            "stripe",
+            {"signing_secret": "whsec_stripe_secret_value"},
+            ["whsec_stripe_secret_value"],
+        ),
+        (
+            "rmfg",
+            {"signing_secret": "rmfg_signing_secret_value"},
+            ["rmfg_signing_secret_value"],
+        ),
+        (
+            "airtable",
+            {
+                "mac_secret": "airtable_mac_secret_b64",
+                "webhook_id": "ach_airtable_webhook_id",
+                "base_id": "app123",
+                "cursor": 1,
+            },
+            ["airtable_mac_secret_b64", "ach_airtable_webhook_id"],
+        ),
+        (
+            "exa",
+            {
+                "exa_secret": "exa_signing_secret_value",
+                "events": ["webset.created"],
+            },
+            ["exa_signing_secret_value"],
+        ),
+    ],
+    ids=["github", "stripe", "rmfg", "airtable", "exa"],
+)
+def test_preset_serialization_redacts_webhook_signing_material(
+    provider: str,
+    config: dict,
+    secret_values: list[str],
+):
+    """A serialized preset must never leak the webhook's signing secret,
+    provider webhook id, or provider config (GHSA-4m2w-qfr5-9f3v), while still
+    exposing the ingress URL and non-sensitive metadata the frontend needs."""
+    preset = library_model.LibraryAgentPreset.from_db(
+        _preset_row_with_webhook(provider=provider, config=config)
+    )
 
     dumped = preset.model_dump(mode="json")
     assert dumped["webhook"] is not None
     assert "secret" not in dumped["webhook"]
     assert "provider_webhook_id" not in dumped["webhook"]
+    assert "config" not in dumped["webhook"]
     # Non-sensitive fields callers rely on are preserved.
     assert dumped["webhook"]["id"] == "wh-1"
     assert dumped["webhook"]["url"]
 
-    # The secret must not leak through JSON string serialization either.
+    # Secrets must not leak through JSON string serialization either.
     serialized = preset.model_dump_json()
     assert "super-secret-signing-key" not in serialized
     assert "gh-provider-123" not in serialized
+    for secret_value in secret_values:
+        assert secret_value not in serialized
 
 
 def test_preset_with_webhook_survives_the_rpc_round_trip():
@@ -445,7 +493,12 @@ def test_preset_with_webhook_survives_the_rpc_round_trip():
     rebuilds them with the RPC client's validator. A preset whose webhook cannot
     make that trip reaches the copilot tools as a dict, and every read of
     ``.webhook`` on it fails."""
-    preset = library_model.LibraryAgentPreset.from_db(_preset_row_with_webhook())
+    preset = library_model.LibraryAgentPreset.from_db(
+        _preset_row_with_webhook(
+            provider="stripe",
+            config={"signing_secret": "whsec_rpc_secret"},
+        )
+    )
     assert preset.webhook is not None
     adapter = _build_return_adapter(
         setup_triggered_preset,
@@ -460,3 +513,6 @@ def test_preset_with_webhook_survives_the_rpc_round_trip():
     assert delivered.webhook is not None
     assert delivered.webhook.url == preset.webhook.url
     assert delivered.webhook.provider == preset.webhook.provider
+    assert delivered.webhook.config == {}
+    assert delivered.webhook.secret == ""
+    assert delivered.webhook.provider_webhook_id == ""

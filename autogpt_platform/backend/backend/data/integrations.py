@@ -74,14 +74,16 @@ class Webhook(BaseDbModel):
 
 class WebhookWithoutSecrets(Webhook):
     """
-    Webhook variant that excludes the signing secret and the provider's webhook
-    id from serialization (GHSA-4m2w-qfr5-9f3v).
+    Webhook variant that excludes the signing secret, the provider's webhook
+    id, and provider config (which may hold provider-issued signing secrets)
+    from serialization (GHSA-4m2w-qfr5-9f3v).
 
     Used where a webhook leaves the backend: API responses and the
     database-manager RPC. The defaults let the payload validate back on the
     other side, so a preset survives the trip instead of arriving as a dict.
     """
 
+    config: dict = Field(default_factory=dict, exclude=True)
     secret: str = Field(default="", exclude=True)
     provider_webhook_id: str = Field(default="", exclude=True)
 
